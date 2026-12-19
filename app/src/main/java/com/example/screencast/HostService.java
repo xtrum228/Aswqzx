@@ -15,6 +15,12 @@ import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.net.wifi.WifiManager;
+import android.os.SystemClock;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -77,6 +83,10 @@ public class HostService extends Service {
     private volatile DataOutputStream out;
     private volatile Socket clientSock;
     private final Object wlock = new Object();
+    private volatile boolean dropUntilKey = true;
+    private WifiManager.WifiLock wifiLock;
+    private ConnectivityManager.NetworkCallback netCb;
+    private Network boundNet;
     private long lastWarn = 0;
 
     @Override
@@ -115,6 +125,10 @@ public class HostService extends Service {
             }, handler);
 
             running = true;
+            NetUtil.bindWifi(this);
+            boundNet = NetUtil.wifi(this);
+            wifiLock = NetUtil.wifiLock(this);
+            watchNetwork();
             startEncoder(curLong);
             startServer();
 
@@ -206,13 +220,20 @@ public class HostService extends Service {
                             MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
                     f.setInteger(MediaFormat.KEY_BIT_RATE,
                             Math.max(1500000, Math.min(12000000, w * h * 5)));
-                    f.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
+                    f.setInteger(MediaFormat.KEY_FRAME_RATE, 60);
                     f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
                     if (variant == 0) {
                         f.setInteger(MediaFormat.KEY_PRIORITY, 0);
                         f.setInteger(MediaFormat.KEY_PROFILE,
                                 MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
                         f.setLong("repeat-previous-frame-after", 300000);
+                        f.setInteger(MediaFormat.KEY_BITRATE_MODE,
+                                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+                        f.setInteger("max-bframes", 0);
+                        f.setInteger("latency", 0);
+                        f.setInteger("low-latency", 1);
+                        f.setInteger("vendor.qti-ext-enc-low-latency.enable", 1);
+                        f.setInteger("vendor.hisi-ext-low-latency-video-enc.video-scene-for-low-latency-req", 1);
                     }
                     e = MediaCodec.createEncoderByType("video/avc");
                     e.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -307,7 +328,16 @@ public class HostService extends Service {
                     csd = d;
                     send(1, d);
                 } else {
+                    boolean key = (bi.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+                    if (dropUntilKey && !key) continue;
+                    if (key) dropUntilKey = false;
+                    long t0 = SystemClock.uptimeMillis();
                     send(2, d);
+                    if (!key && SystemClock.uptimeMillis() - t0 > 100) {
+                        // сеть не успевает: выкидываем старые кадры и ждём свежий ключевой
+                        dropUntilKey = true;
+                        requestSync();
+                    }
                 }
             } catch (Exception ex) {
                 if (running && g == gen) lastError = "Кодер: " + describe(ex);
@@ -327,6 +357,30 @@ public class HostService extends Service {
     }
 
     // ---------------- Сеть ----------------
+
+    private void watchNetwork() {
+        try {
+            final ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            netCb = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network n) {
+                    if (n.equals(boundNet)) return;
+                    boundNet = n;
+                    try {
+                        cm.bindProcessToNetwork(n);
+                        if (running) {
+                            if (server != null) server.close();
+                            startServer();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            };
+            cm.registerNetworkCallback(new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), netCb);
+        } catch (Exception ignored) {
+        }
+    }
 
     private void send(int type, byte[] data) {
         DataOutputStream o = out;
@@ -387,6 +441,7 @@ public class HostService extends Service {
             sendSize();
             byte[] c = csd;
             if (c != null) send(1, c);
+            dropUntilKey = true;
             requestSync();
 
             DataInputStream in = new DataInputStream(new BufferedInputStream(s.getInputStream()));
@@ -510,6 +565,13 @@ public class HostService extends Service {
     public void onDestroy() {
         running = false;
         isRunning = false;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (netCb != null) cm.unregisterNetworkCallback(netCb);
+            cm.bindProcessToNetwork(null);
+            if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        } catch (Exception ignored) {
+        }
         try {
             ((DisplayManager) getSystemService(DISPLAY_SERVICE))
                     .unregisterDisplayListener(displayListener);
