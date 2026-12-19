@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_description">Нужна, чтобы управлять этим телефоном с другого телефона: нажатия, свайпы, кнопки Назад, Домой и блокировка.</string>
+</resources>
