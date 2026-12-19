@@ -4,4 +4,4 @@
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagDefault"
     android:canPerformGestures="true"
-    android:description="Нужна, чтобы управлять этим телефоном с другого телефона: нажатия, свайпы, кнопки Назад, Домой и блокировка." />
+    android:description="@string/accessibility_description" />
