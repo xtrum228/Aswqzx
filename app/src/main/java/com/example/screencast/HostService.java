@@ -51,6 +51,11 @@ import java.nio.charset.StandardCharsets;
 public class HostService extends Service {
     static final int PORT = 8765;
     static volatile boolean isRunning = false;
+    static volatile String lastError = "";
+
+    private static String describe(Throwable t) {
+        return t.getClass().getSimpleName() + ": " + t.getMessage();
+    }
 
     private MediaProjection projection;
     private VirtualDisplay vdisplay;
@@ -86,6 +91,7 @@ public class HostService extends Service {
             return START_NOT_STICKY;
         }
         if (isRunning) return START_NOT_STICKY;
+        lastError = "";
 
         goForeground();
 
@@ -103,6 +109,7 @@ public class HostService extends Service {
             projection.registerCallback(new MediaProjection.Callback() {
                 @Override
                 public void onStop() {
+                    if (lastError.isEmpty()) lastError = "Система остановила захват экрана";
                     stopSelf();
                 }
             }, handler);
@@ -114,7 +121,8 @@ public class HostService extends Service {
             ((DisplayManager) getSystemService(DISPLAY_SERVICE))
                     .registerDisplayListener(displayListener, handler);
             isRunning = true;
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            lastError = describe(e);
             stopSelf();
         }
         return START_NOT_STICKY;
@@ -186,36 +194,43 @@ public class HostService extends Service {
         Surface surf = null;
         int w = 0, h = 0;
         int[] aligns = {2, 16};
-        for (int a : aligns) {
-            w = align(Math.round(realW * k), a);
-            h = align(Math.round(realH * k), a);
-            try {
-                MediaFormat f = MediaFormat.createVideoFormat("video/avc", w, h);
-                f.setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-                f.setInteger(MediaFormat.KEY_BIT_RATE,
-                        Math.max(1500000, Math.min(12000000, w * h * 5)));
-                f.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
-                f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
-                f.setInteger(MediaFormat.KEY_PRIORITY, 0);
-                f.setInteger(MediaFormat.KEY_PROFILE,
-                        MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
-                f.setLong("repeat-previous-frame-after", 300000);
-                e = MediaCodec.createEncoderByType("video/avc");
-                e.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-                surf = e.createInputSurface();
-                break;
-            } catch (Exception ex) {
-                if (e != null) {
-                    try {
-                        e.release();
-                    } catch (Exception ignored) {
+        Exception lastEx = null;
+        outer:
+        for (int variant = 0; variant < 2; variant++) {
+            for (int a : aligns) {
+                w = align(Math.round(realW * k), a);
+                h = align(Math.round(realH * k), a);
+                try {
+                    MediaFormat f = MediaFormat.createVideoFormat("video/avc", w, h);
+                    f.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+                    f.setInteger(MediaFormat.KEY_BIT_RATE,
+                            Math.max(1500000, Math.min(12000000, w * h * 5)));
+                    f.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
+                    f.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+                    if (variant == 0) {
+                        f.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                        f.setInteger(MediaFormat.KEY_PROFILE,
+                                MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+                        f.setLong("repeat-previous-frame-after", 300000);
                     }
+                    e = MediaCodec.createEncoderByType("video/avc");
+                    e.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                    surf = e.createInputSurface();
+                    break outer;
+                } catch (Exception ex) {
+                    lastEx = ex;
+                    if (e != null) {
+                        try {
+                            e.release();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    e = null;
                 }
-                e = null;
             }
         }
-        if (e == null) throw new RuntimeException("Кодер не запустился");
+        if (e == null) throw new RuntimeException("Кодер: " + lastEx);
         e.start();
 
         if (vdisplay == null) {
@@ -295,6 +310,7 @@ public class HostService extends Service {
                     send(2, d);
                 }
             } catch (Exception ex) {
+                if (running && g == gen) lastError = "Кодер: " + describe(ex);
                 break;
             }
         }
