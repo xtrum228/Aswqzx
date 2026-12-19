@@ -4,10 +4,17 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
+import android.net.wifi.WifiManager;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -16,7 +23,9 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
@@ -37,7 +46,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.IntConsumer;
 
-/** Пульт: показывает экран другого телефона и отправляет касания и кнопки. */
+/** Пульт: показывает экран другого телефона и отправляет касания, жесты и кнопки. */
 public class ClientActivity extends Activity implements SurfaceHolder.Callback {
     static final int PORT = HostService.PORT;
     static final int[] RES = {640, 960, 1280, 1600};
@@ -45,8 +54,15 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
     private String ip;
     private SurfaceView sv;
     private FrameLayout box;
-    private TextView status;
+    private LinearLayout bars;
+    private LinearLayout island;
+    private HorizontalScrollView islandPanel;
+    private TextView dot, status;
+    private View homeBar;
     private SharedPreferences prefs;
+    private float d;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private WifiManager.WifiLock wifiLock;
 
     private volatile Socket sock;
     private volatile DataOutputStream out;
@@ -60,25 +76,66 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
     private int mode = 0;      // 0 вписать, 1 растянуть, 2 оригинал
     private int sx = 100, sy = 100;
     private int resLong = 1280;
+    private boolean fullscreen = false;
+    private boolean gestures = true;
+
+    // жесты от краёв
+    private int gz = 0;        // 0 нет, 1 низ, 2 лево, 3 право, 4 верх
+    private float gx0, gy0, glx, gly;
+    private long gMoveT;
+
+    private final Runnable hidePanel = new Runnable() {
+        @Override
+        public void run() {
+            islandPanel.setVisibility(View.GONE);
+        }
+    };
+
+    private int dp(float v) {
+        return Math.round(v * d);
+    }
+
+    private GradientDrawable rounded(int fill, int stroke, float radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(fill);
+        g.setCornerRadius(dp(radiusDp));
+        if (stroke != 0) g.setStroke(dp(1), stroke);
+        return g;
+    }
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= 28) {
+            getWindow().getAttributes().layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        d = getResources().getDisplayMetrics().density;
+
+        NetUtil.bindWifi(this);
+        wifiLock = NetUtil.wifiLock(this);
+
         ip = getIntent().getStringExtra("ip");
         prefs = getSharedPreferences("cast", MODE_PRIVATE);
         mode = prefs.getInt("mode", 0);
         sx = prefs.getInt("sx", 100);
         sy = prefs.getInt("sy", 100);
         resLong = prefs.getInt("res", 1280);
+        gestures = prefs.getBoolean("gest", true);
+        fullscreen = prefs.getBoolean("full", false);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.BLACK);
+        FrameLayout rootFrame = new FrameLayout(this);
+        rootFrame.setBackgroundColor(Color.BLACK);
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        rootFrame.addView(content, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         box = new FrameLayout(this);
         box.setBackgroundColor(Color.BLACK);
-        root.addView(box, new LinearLayout.LayoutParams(
+        content.addView(box, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         sv = new SurfaceView(this);
@@ -87,6 +144,14 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
                 Gravity.CENTER));
 
+        homeBar = new View(this);
+        homeBar.setBackground(rounded(0x66FFFFFF, 0, 3));
+        FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(dp(120), dp(5),
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        hp.bottomMargin = dp(5);
+        box.addView(homeBar, hp);
+        homeBar.setVisibility(gestures ? View.VISIBLE : View.GONE);
+
         status = new TextView(this);
         status.setTextColor(Color.WHITE);
         status.setBackgroundColor(0x99000000);
@@ -94,34 +159,17 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
         status.setText("Подключение…");
         box.addView(status, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+                Gravity.CENTER));
 
         box.addOnLayoutChangeListener((v, l, t, r, bt, ol, ot, or, ob) -> {
             if (r - l != or - ol || bt - t != ob - ot) layoutVideo();
         });
 
-        sv.setOnTouchListener((v, e) -> {
-            int a;
-            switch (e.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    a = 0;
-                    break;
-                case MotionEvent.ACTION_MOVE:
-                    a = 1;
-                    break;
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    a = 2;
-                    break;
-                default:
-                    return true;
-            }
-            float x = e.getX() / Math.max(1, v.getWidth());
-            float y = e.getY() / Math.max(1, v.getHeight());
-            send(ByteBuffer.allocate(10).put((byte) 1).put((byte) a).putFloat(x).putFloat(y).array());
-            return true;
-        });
+        sv.setOnTouchListener((v, e) -> onVideoTouch(v, e));
 
+        // ----- нижние кнопки (обычный режим) -----
+        bars = new LinearLayout(this);
+        bars.setOrientation(LinearLayout.VERTICAL);
         LinearLayout r1 = row();
         r1.addView(btn("Назад", () -> key(0)));
         r1.addView(btn("Домой", () -> key(1)));
@@ -134,10 +182,217 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
         r2.addView(btn("Выкл. экран", () -> key(3)));
         r2.addView(btn("Вкл. экран", () -> key(6)));
         r2.addView(btn("Настройки", this::showSettings));
-        root.addView(r1);
-        root.addView(r2);
+        LinearLayout r3 = row();
+        r3.addView(btn("На весь экран", () -> setFullscreen(true)));
+        bars.addView(r1);
+        bars.addView(r2);
+        bars.addView(r3);
+        content.addView(bars);
 
-        setContentView(root);
+        // ----- островок (полноэкранный режим) -----
+        island = new LinearLayout(this);
+        island.setOrientation(LinearLayout.VERTICAL);
+        island.setGravity(Gravity.CENTER_HORIZONTAL);
+        FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP);
+        ilp.setMargins(dp(10), dp(6), dp(10), 0);
+        rootFrame.addView(island, ilp);
+
+        dot = new TextView(this);
+        dot.setText("● ▾");
+        dot.setTextSize(12);
+        dot.setTextColor(0xFFFFA000);
+        dot.setGravity(Gravity.CENTER);
+        dot.setBackground(rounded(0xFF000000, 0xFF555555, 14));
+        dot.setOnClickListener(v -> togglePanel());
+        island.addView(dot, new LinearLayout.LayoutParams(dp(84), dp(28)));
+
+        islandPanel = new HorizontalScrollView(this);
+        islandPanel.setBackground(rounded(0xE6202020, 0xFF444444, 16));
+        islandPanel.setHorizontalScrollBarEnabled(false);
+        islandPanel.setVisibility(View.GONE);
+        LinearLayout pl = new LinearLayout(this);
+        pl.setOrientation(LinearLayout.HORIZONTAL);
+        pl.setPadding(dp(6), dp(4), dp(6), dp(4));
+        pl.addView(panelBtn("Назад", () -> key(0)));
+        pl.addView(panelBtn("Домой", () -> key(1)));
+        pl.addView(panelBtn("Задачи", () -> key(2)));
+        pl.addView(panelBtn("Шторка", () -> key(7)));
+        pl.addView(panelBtn("Громче", () -> key(4)));
+        pl.addView(panelBtn("Тише", () -> key(5)));
+        pl.addView(panelBtn("Выкл. экран", () -> key(3)));
+        pl.addView(panelBtn("Вкл. экран", () -> key(6)));
+        pl.addView(panelBtn("Питание", () -> key(8)));
+        pl.addView(panelBtn("Настройки", this::showSettings));
+        pl.addView(panelBtn("Свернуть", () -> setFullscreen(false)));
+        islandPanel.addView(pl);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        plp.topMargin = dp(6);
+        island.addView(islandPanel, plp);
+
+        setContentView(rootFrame);
+        applyFullscreenState();
+    }
+
+    // ---------------- Полный экран и островок ----------------
+
+    private void setFullscreen(boolean f) {
+        fullscreen = f;
+        prefs.edit().putBoolean("full", f).apply();
+        applyFullscreenState();
+    }
+
+    private void applyFullscreenState() {
+        bars.setVisibility(fullscreen ? View.GONE : View.VISIBLE);
+        island.setVisibility(fullscreen ? View.VISIBLE : View.GONE);
+        islandPanel.setVisibility(View.GONE);
+        applySystemUi();
+    }
+
+    private void applySystemUi() {
+        int flags = View.SYSTEM_UI_FLAG_VISIBLE;
+        if (fullscreen) {
+            flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+        }
+        getWindow().getDecorView().setSystemUiVisibility(flags);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) applySystemUi();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (fullscreen) setFullscreen(false);
+        else super.onBackPressed();
+    }
+
+    private void togglePanel() {
+        boolean show = islandPanel.getVisibility() != View.VISIBLE;
+        islandPanel.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (show) schedulePanelHide();
+    }
+
+    private void schedulePanelHide() {
+        ui.removeCallbacks(hidePanel);
+        ui.postDelayed(hidePanel, 5000);
+    }
+
+    private Button panelBtn(String text, Runnable r) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(12);
+        b.setAllCaps(false);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setPadding(dp(12), 0, dp(12), 0);
+        b.setOnClickListener(v -> {
+            r.run();
+            schedulePanelHide();
+        });
+        b.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+        return b;
+    }
+
+    // ---------------- Касания и жесты ----------------
+
+    private boolean onVideoTouch(View v, MotionEvent e) {
+        int act = e.getActionMasked();
+        float w = Math.max(1, v.getWidth()), h = Math.max(1, v.getHeight());
+        float x = e.getX() / w, y = e.getY() / h;
+        long now = SystemClock.uptimeMillis();
+
+        if (act == MotionEvent.ACTION_DOWN) {
+            gz = 0;
+            if (gestures) {
+                if (y > 0.93f) gz = 1;
+                else if (y < 0.05f) gz = 4;
+                else if (x < 0.06f) gz = 2;
+                else if (x > 0.94f) gz = 3;
+            }
+            if (gz != 0) {
+                gx0 = glx = x;
+                gy0 = gly = y;
+                gMoveT = now;
+                return true;
+            }
+        }
+
+        if (gz != 0) {
+            if (act == MotionEvent.ACTION_MOVE) {
+                if (Math.hypot((x - glx) * w, (y - gly) * h) > 8 * d) {
+                    glx = x;
+                    gly = y;
+                    gMoveT = now;
+                }
+            } else if (act == MotionEvent.ACTION_UP) {
+                finishGesture(v, x, y, now);
+                gz = 0;
+            } else if (act == MotionEvent.ACTION_CANCEL) {
+                gz = 0;
+            }
+            return true;
+        }
+
+        int a;
+        switch (act) {
+            case MotionEvent.ACTION_DOWN:
+                a = 0;
+                break;
+            case MotionEvent.ACTION_MOVE:
+                a = 1;
+                break;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                a = 2;
+                break;
+            default:
+                return true;
+        }
+        send(ByteBuffer.allocate(10).put((byte) 1).put((byte) a).putFloat(x).putFloat(y).array());
+        return true;
+    }
+
+    private void finishGesture(View v, float x, float y, long now) {
+        boolean fired = false;
+        switch (gz) {
+            case 1:   // вверх от низа: домой, с задержкой в конце: задачи
+                if (gy0 - y > 0.10f) {
+                    key(now - gMoveT > 350 ? 2 : 1);
+                    fired = true;
+                }
+                break;
+            case 2:   // от левого края внутрь: назад
+                if (x - gx0 > 0.12f) {
+                    key(0);
+                    fired = true;
+                }
+                break;
+            case 3:   // от правого края внутрь: назад
+                if (gx0 - x > 0.12f) {
+                    key(0);
+                    fired = true;
+                }
+                break;
+            case 4:   // вниз от верха: шторка
+                if (y - gy0 > 0.10f) {
+                    key(7);
+                    fired = true;
+                }
+                break;
+            default:
+                break;
+        }
+        if (fired) v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
     }
 
     // ---------------- UI ----------------
@@ -182,7 +437,7 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
 
     private void save() {
         prefs.edit().putInt("mode", mode).putInt("sx", sx).putInt("sy", sy)
-                .putInt("res", resLong).apply();
+                .putInt("res", resLong).putBoolean("gest", gestures).apply();
     }
 
     private TextView label(String t) {
@@ -240,6 +495,16 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
         l.setOrientation(LinearLayout.VERTICAL);
         l.setPadding(40, 10, 40, 10);
 
+        CheckBox cb = new CheckBox(this);
+        cb.setText("Жесты как на iPhone (свайп от краёв экрана)");
+        cb.setChecked(gestures);
+        cb.setOnCheckedChangeListener((c, on) -> {
+            gestures = on;
+            homeBar.setVisibility(on ? View.VISIBLE : View.GONE);
+            save();
+        });
+        l.addView(cb);
+
         l.addView(label("Режим картинки"));
         l.addView(radios(new String[]{"Вписать", "Растянуть на весь экран", "Оригинальный размер"},
                 mode, i -> {
@@ -278,9 +543,11 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
         runOnUiThread(() -> {
             if (s == null) {
                 status.setVisibility(View.GONE);
+                dot.setTextColor(0xFF4CAF50);
             } else {
                 status.setText(s);
                 status.setVisibility(View.VISIBLE);
+                dot.setTextColor(0xFFFFA000);
             }
         });
     }
@@ -344,7 +611,12 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     protected void onDestroy() {
         alive = false;
+        ui.removeCallbacks(hidePanel);
         sender.shutdown();
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        } catch (Exception ignored) {
+        }
         super.onDestroy();
     }
 
@@ -366,9 +638,9 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
                     int t = in.readUnsignedByte();
                     int len = in.readInt();
                     if (len < 0 || len > 8000000) throw new IOException("bad length");
-                    byte[] d = new byte[len];
-                    in.readFully(d);
-                    handle(t, d);
+                    byte[] data = new byte[len];
+                    in.readFully(data);
+                    handle(t, data);
                 }
             } catch (Exception e) {
                 if (alive) setStatus("Нет связи, повтор…");
@@ -389,10 +661,10 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
-    private void handle(int type, byte[] d) throws IOException {
+    private void handle(int type, byte[] data) throws IOException {
         switch (type) {
             case 0: {
-                ByteBuffer bb = ByteBuffer.wrap(d);
+                ByteBuffer bb = ByteBuffer.wrap(data);
                 final int w = bb.getInt(), h = bb.getInt();
                 closeDec();
                 dec = new Dec(w, h, sv.getHolder().getSurface());
@@ -404,13 +676,13 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
                 break;
             }
             case 1:
-                if (dec != null) dec.feed(d, MediaCodec.BUFFER_FLAG_CODEC_CONFIG);
+                if (dec != null) dec.feed(data, MediaCodec.BUFFER_FLAG_CODEC_CONFIG);
                 break;
             case 2:
-                if (dec != null && !dec.feed(d, 0)) requestKey();
+                if (dec != null && !dec.feed(data, 0)) requestKey();
                 break;
             case 3: {
-                final String msg = new String(d, StandardCharsets.UTF_8);
+                final String msg = new String(data, StandardCharsets.UTF_8);
                 runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
                 break;
             }
@@ -438,6 +710,9 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
             f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 1 << 20);
             try {
                 f.setInteger("low-latency", 1);
+                f.setInteger("vendor.qti-ext-dec-low-latency.enable", 1);
+                f.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1);
+                f.setInteger(MediaFormat.KEY_OPERATING_RATE, 120);
             } catch (Exception ignored) {
             }
             c.configure(f, s, null, 0);
@@ -447,7 +722,7 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
                 while (run) {
                     try {
                         int i = c.dequeueOutputBuffer(bi, 10000);
-                        if (i >= 0) c.releaseOutputBuffer(i, true);
+                        if (i >= 0) c.releaseOutputBuffer(i, System.nanoTime());
                     } catch (Exception e) {
                         break;
                     }
@@ -456,14 +731,14 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
             t.start();
         }
 
-        boolean feed(byte[] d, int flags) {
+        boolean feed(byte[] data, int flags) {
             try {
                 int i = c.dequeueInputBuffer(15000);
                 if (i < 0) return false;
                 ByteBuffer b = c.getInputBuffer(i);
                 b.clear();
-                b.put(d);
-                c.queueInputBuffer(i, 0, d.length, System.nanoTime() / 1000, flags);
+                b.put(data);
+                c.queueInputBuffer(i, 0, data.length, System.nanoTime() / 1000, flags);
                 return true;
             } catch (Exception e) {
                 return false;
