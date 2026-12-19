@@ -6,6 +6,8 @@ import android.content.SharedPreferences;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.text.InputType;
 import android.view.Gravity;
@@ -26,6 +28,14 @@ public class MainActivity extends Activity {
     TextView hostInfo, ctrlInfo;
     EditText ipField;
     SharedPreferences prefs;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Runnable tick = new Runnable() {
+        @Override
+        public void run() {
+            refresh();
+            ui.postDelayed(this, 1000);
+        }
+    };
 
     private TextView text(String s, int size) {
         TextView t = new TextView(this);
@@ -116,8 +126,23 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (HostService.isRunning) showUrl();
-        else hostInfo.setText("Нажми кнопку, чтобы начать. Оба телефона должны быть в одной Wi-Fi сети.");
+        ui.post(tick);
+    }
+
+    @Override
+    protected void onPause() {
+        ui.removeCallbacks(tick);
+        super.onPause();
+    }
+
+    void refresh() {
+        if (HostService.isRunning) {
+            showUrl();
+        } else if (!HostService.lastError.isEmpty()) {
+            hostInfo.setText("Показ остановился. Причина:\n" + HostService.lastError);
+        } else {
+            hostInfo.setText("Нажми кнопку, чтобы начать. Оба телефона должны быть в одной Wi-Fi сети.");
+        }
         ctrlInfo.setText(ControlService.inst != null
                 ? "Управление: включено ✓"
                 : "Управление: выключено. Без него другой телефон сможет только смотреть.");
@@ -131,7 +156,7 @@ public class MainActivity extends Activity {
             i.putExtra("code", res);
             i.putExtra("data", data);
             startForegroundService(i);
-            showUrl();
+            hostInfo.setText("Запуск…");
         }
     }
 
