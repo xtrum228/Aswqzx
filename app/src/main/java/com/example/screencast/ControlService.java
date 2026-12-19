@@ -90,7 +90,7 @@ public class ControlService extends AccessibilityService {
         if (move) p.lineTo(px, py);
 
         long now = SystemClock.uptimeMillis();
-        long dur = Math.max(5, Math.min(80, now - lastDispatch));
+        long dur = Math.max(5, Math.min(50, now - lastDispatch));
         try {
             cur = cur.continueStroke(p, 0, dur, !ending);
         } catch (Exception e) {
