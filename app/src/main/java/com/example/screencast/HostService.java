@@ -58,6 +58,7 @@ public class HostService extends Service {
     static final int PORT = 8765;
     static volatile boolean isRunning = false;
     static volatile String lastError = "";
+    static volatile boolean noRearm = false;
 
     private static String describe(Throwable t) {
         return t.getClass().getSimpleName() + ": " + t.getMessage();
@@ -102,6 +103,7 @@ public class HostService extends Service {
         }
         if (isRunning) return START_NOT_STICKY;
         lastError = "";
+        noRearm = false;
 
         goForeground();
 
@@ -130,6 +132,7 @@ public class HostService extends Service {
             wifiLock = NetUtil.wifiLock(this);
             watchNetwork();
             startEncoder(curLong);
+            StandbyService.shutdown(this);
             startServer();
 
             ((DisplayManager) getSystemService(DISPLAY_SERVICE))
@@ -528,6 +531,11 @@ public class HostService extends Service {
                 wl.acquire(3000);
                 return;
             }
+            if (code == 9) {
+                noRearm = true;
+                stopSelf();
+                return;
+            }
             ControlService c = ControlService.inst;
             if (c == null) {
                 warnNoControl();
@@ -593,6 +601,13 @@ public class HostService extends Service {
         } catch (Exception ignored) {
         }
         if (ht != null) ht.quitSafely();
+        try {
+            if (!noRearm && lastError.isEmpty()
+                    && getSharedPreferences("cast", MODE_PRIVATE).getBoolean("auto", false)) {
+                startForegroundService(new Intent(this, StandbyService.class));
+            }
+        } catch (Exception ignored) {
+        }
         super.onDestroy();
     }
 }
