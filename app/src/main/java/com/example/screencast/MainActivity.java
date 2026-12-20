@@ -4,6 +4,10 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.media.projection.MediaProjectionManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -12,6 +16,7 @@ import android.provider.Settings;
 import android.text.InputType;
 import android.view.Gravity;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -27,6 +32,7 @@ public class MainActivity extends Activity {
     static final int REQ = 1;
     TextView hostInfo, ctrlInfo;
     EditText ipField;
+    CheckBox autoBox;
     SharedPreferences prefs;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable tick = new Runnable() {
@@ -66,6 +72,7 @@ public class MainActivity extends Activity {
         Button start = new Button(this);
         start.setText("Показывать экран");
         start.setOnClickListener(v -> {
+            StandbyService.shutdown(this);
             MediaProjectionManager m =
                     (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
             startActivityForResult(m.createScreenCaptureIntent(), REQ);
@@ -75,10 +82,30 @@ public class MainActivity extends Activity {
         Button stop = new Button(this);
         stop.setText("Остановить показ");
         stop.setOnClickListener(v -> {
+            autoBox.setChecked(false);
             stopService(new Intent(this, HostService.class));
             hostInfo.setText("Показ остановлен.");
         });
         root.addView(stop);
+
+        autoBox = new CheckBox(this);
+        autoBox.setText("Автозапуск показа, когда подключается пульт");
+        autoBox.setChecked(prefs.getBoolean("auto", false));
+        autoBox.setOnCheckedChangeListener((c, on) -> {
+            prefs.edit().putBoolean("auto", on).apply();
+            if (on) {
+                if (!Settings.canDrawOverlays(this)) {
+                    Toast.makeText(this, "Разреши «Поверх других окон» для ScreenCast",
+                            Toast.LENGTH_LONG).show();
+                    startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:" + getPackageName())));
+                }
+                armStandby();
+            } else {
+                StandbyService.shutdown(this);
+            }
+        });
+        root.addView(autoBox);
 
         ctrlInfo = text("", 15);
         root.addView(ctrlInfo);
@@ -121,6 +148,16 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2);
         }
+        if (prefs.getBoolean("auto", false)) armStandby();
+    }
+
+    private void armStandby() {
+        if (!HostService.isRunning && !StandbyService.isRunning) {
+            try {
+                startForegroundService(new Intent(this, StandbyService.class));
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     @Override
@@ -138,14 +175,40 @@ public class MainActivity extends Activity {
     void refresh() {
         if (HostService.isRunning) {
             showUrl();
+        } else if (StandbyService.isRunning) {
+            String ip = ip();
+            hostInfo.setText("Автозапуск включён. Жду подключения пульта.\nIP этого телефона: "
+                    + (ip == null ? "Wi-Fi не найден" : ip));
         } else if (!HostService.lastError.isEmpty()) {
             hostInfo.setText("Показ остановился. Причина:\n" + HostService.lastError);
         } else {
             hostInfo.setText("Нажми кнопку, чтобы начать. Оба телефона должны быть в одной Wi-Fi сети.");
         }
-        ctrlInfo.setText(ControlService.inst != null
+        if (vpnActive()) {
+            hostInfo.append("\n\n⚠ Включён VPN. Он может рвать связь между телефонами. "
+                    + "В настройках VPN-приложения исключи ScreenCast из VPN "
+                    + "(раздельное туннелирование / обход для приложений).");
+        }
+
+        String c = ControlService.inst != null
                 ? "Управление: включено ✓"
-                : "Управление: выключено. Без него другой телефон сможет только смотреть.");
+                : "Управление: выключено. Без него другой телефон сможет только смотреть.";
+        if (autoBox.isChecked() && !Settings.canDrawOverlays(this)) {
+            c += "\nДля автозапуска нужно разрешение «Поверх других окон»: сними и поставь галочку заново.";
+        }
+        ctrlInfo.setText(c);
+    }
+
+    private boolean vpnActive() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            for (Network n : cm.getAllNetworks()) {
+                NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+                if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
     }
 
     @Override
@@ -157,6 +220,8 @@ public class MainActivity extends Activity {
             i.putExtra("data", data);
             startForegroundService(i);
             hostInfo.setText("Запуск…");
+        } else if (req == REQ && prefs.getBoolean("auto", false)) {
+            armStandby();
         }
     }
 
