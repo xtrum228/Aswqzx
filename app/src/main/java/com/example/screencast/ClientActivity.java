@@ -184,6 +184,7 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
         r2.addView(btn("Настройки", this::showSettings));
         LinearLayout r3 = row();
         r3.addView(btn("На весь экран", () -> setFullscreen(true)));
+        r3.addView(btn("Завершить показ", () -> key(9)));
         bars.addView(r1);
         bars.addView(r2);
         bars.addView(r3);
@@ -224,6 +225,7 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
         pl.addView(panelBtn("Вкл. экран", () -> key(6)));
         pl.addView(panelBtn("Питание", () -> key(8)));
         pl.addView(panelBtn("Настройки", this::showSettings));
+        pl.addView(panelBtn("Завершить показ", () -> key(9)));
         pl.addView(panelBtn("Свернуть", () -> setFullscreen(false)));
         islandPanel.addView(pl);
         LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
@@ -643,7 +645,7 @@ public class ClientActivity extends Activity implements SurfaceHolder.Callback {
                     handle(t, data);
                 }
             } catch (Exception e) {
-                if (alive) setStatus("Нет связи, повтор…");
+                if (alive) setStatus("Нет связи, повтор…\n(Если на втором телефоне включён VPN, исключи в нём ScreenCast)");
             } finally {
                 out = null;
                 closeDec();
